@@ -1,0 +1,46 @@
+{
+  "name": "app-store-publisher-mcp",
+  "version": "1.0.0",
+  "description": "MCP server to publish Android apps to Samsung Galaxy Store & Huawei AppGallery from AI agents (Claude Code, Cursor, VS Code, Antigravity, OpenCode) — Seller API, AppGallery Connect Publishing API, APK/AAB submission, IAP receipt verification.",
+  "main": "index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node index.js"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "model-context-protocol",
+    "samsung-galaxy-store",
+    "galaxy-store-developer-api",
+    "huawei-appgallery",
+    "appgallery-connect-api",
+    "app-store-publishing",
+    "android-app-publishing",
+    "apk-upload",
+    "app-submission-automation",
+    "claude-code",
+    "cursor",
+    "ai-agents"
+  ],
+  "author": "Alvin Ahmad (https://github.com/qalvinahmad)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/qalvinahmad/app-store-publisher-mcp.git"
+  },
+  "bugs": {
+    "url": "https://github.com/qalvinahmad/app-store-publisher-mcp/issues"
+  },
+  "homepage": "https://github.com/qalvinahmad/app-store-publisher-mcp#readme",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.27.1",
+    "axios": "^1.13.6",
+    "dotenv": "^17.3.1",
+    "jsonwebtoken": "^9.0.3",
+    "zod": "^4.1.11"
+  }
+}
