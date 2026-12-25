@@ -38,7 +38,7 @@ async function withServer(settings, run, extraEnv = {}) {
   );
   const transport = new StdioClientTransport({
     command: process.execPath,
-    args: ['--require', path.join(__dirname, 'mock-axios.js'), path.join(root, 'index.js')],
+    args: ['--require', path.join(__dirname, 'mock-fetch.js'), path.join(root, 'index.js')],
     env: { PATH: process.env.PATH, MOBILE_STORE_MCP_ENV: envFile, ...extraEnv },
     stderr: 'pipe'
   });
@@ -107,6 +107,33 @@ test('refuses to send Huawei credentials to other hosts', () =>
       }
     }
     assert.ok(!all().includes('[mock]'), 'no request may leave the server');
+  }));
+
+test('redirects cannot carry Huawei credentials to other hosts', () =>
+  withServer(FULL, async ({ call, all }) => {
+    const base = 'https://connect-api.cloud.huawei.com';
+    for (const name of ['huawei_sa_api_request', 'huawei_public_api_request']) {
+      const away = await call(name, { method: 'GET', url: `${base}/redirect-away` });
+      assert.match(away.text, /Refused to send .*example\.com/);
+      const inside = await call(name, { method: 'GET', url: `${base}/redirect-inside` });
+      assert.equal(inside.isError, false, inside.text);
+      const write = await call(name, { method: 'POST', url: `${base}/redirect-inside`, data: {} });
+      assert.match(write.text, /HTTP 302/);
+    }
+    assert.ok(!all().includes('GET https://example.com'));
+  }));
+
+test('sends query parameters and JSON bodies, and refuses a body on GET', () =>
+  withServer(FULL, async ({ call }) => {
+    const sent = await call('appgallery_api_request', {
+      method: 'PUT', endpoint: '/echo?a=1', params: { appId: 'x y', langs: ['en', 'id'], skip: null }, data: { name: 'Sample' }
+    });
+    const { url, body, type } = JSON.parse(sent.text).echoed;
+    assert.deepEqual([...new URL(url).searchParams], [['a', '1'], ['appId', 'x y'], ['langs[]', 'en'], ['langs[]', 'id']]);
+    assert.deepEqual(JSON.parse(body), { name: 'Sample' });
+    assert.equal(type, 'application/json');
+    const refused = await call('samsung_api_request', { method: 'GET', endpoint: '/seller/contentList', data: { a: 1 } });
+    assert.match(refused.text, /GET request cannot have a body/);
   }));
 
 test('Samsung publishing works without IAP settings, and the reverse', async () => {

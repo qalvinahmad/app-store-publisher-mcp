@@ -16,7 +16,6 @@ if (envPath) require('dotenv').config({ path: envPath, quiet: true });
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
 const { z } = require('zod');
-const axios = require('axios');
 const jwt = require('jsonwebtoken');
 
 function normalizePem(value) {
@@ -103,7 +102,63 @@ function assertHuaweiUrl(value) {
   }
 }
 
-const http = axios.create({ timeout: 60000 });
+const REQUEST_TIMEOUT_MS = 60000;
+const MAX_REDIRECTS = 5;
+
+function appendParam(query, key, value) {
+  if (value === undefined || value === null) return;
+  if (Array.isArray(value)) value.forEach((item) => appendParam(query, `${key}[]`, item));
+  else if (typeof value === 'object') Object.entries(value).forEach(([k, v]) => appendParam(query, `${key}[${k}]`, v));
+  else query.append(key, String(value));
+}
+
+// Small wrapper around the built-in fetch. Resolves to { status, data } and
+// throws an error with a `response` for any status outside 200-299.
+async function request({ method = 'GET', url, params, data, headers = {}, checkUrl }) {
+  if (method === 'GET' && data !== undefined) {
+    throw new Error('A GET request cannot have a body. Use params instead of data.');
+  }
+  let target = new URL(url);
+  for (const [key, value] of Object.entries(params || {})) appendParam(target.searchParams, key, value);
+
+  const sentHeaders = new Headers(headers);
+  if (data === undefined) sentHeaders.delete('content-type');
+  const body = data === undefined || typeof data === 'string' ? data : JSON.stringify(data);
+  const signal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+
+  for (let redirects = 0; ; redirects += 1) {
+    checkUrl?.(target.href);
+    let response;
+    let text;
+    try {
+      response = await fetch(target, { method, headers: sentHeaders, body, signal, redirect: 'manual' });
+      text = await response.text();
+    } catch (error) {
+      if (error.name === 'TimeoutError') throw new Error(`No answer from ${target.hostname} within ${REQUEST_TIMEOUT_MS / 1000} seconds`);
+      throw new Error(`Could not reach ${target.hostname}: ${error.cause?.code || error.cause?.message || error.message}`);
+    }
+
+    // Only reads follow redirects, so a write is never repeated somewhere else.
+    const location = response.headers.get('location');
+    if (method === 'GET' && response.status >= 300 && response.status < 400 && location) {
+      if (redirects === MAX_REDIRECTS) throw new Error(`Too many redirects from ${target.hostname}`);
+      const next = new URL(location, target);
+      if (next.origin !== target.origin) sentHeaders.delete('authorization');
+      target = next;
+      continue;
+    }
+
+    let parsed = text;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      // Not JSON: return the text as it is.
+    }
+    const result = { status: response.status, data: parsed };
+    if (!response.ok) throw Object.assign(new Error(`HTTP ${response.status}`), { response: result });
+    return result;
+  }
+}
 
 // Configured secrets and live tokens must never reach the client or the log.
 function redact(text) {
@@ -171,16 +226,15 @@ async function getSamsungAccessToken() {
     { algorithm: 'RS256' }
   );
 
-  const response = await http.post(
-    'https://devapi.samsungapps.com/auth/accessToken',
-    {},
-    {
-      headers: {
-        'content-type': 'application/json',
-        Authorization: `Bearer ${signed}`
-      }
+  const response = await request({
+    method: 'POST',
+    url: 'https://devapi.samsungapps.com/auth/accessToken',
+    data: {},
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${signed}`
     }
-  );
+  });
 
   const token = response?.data?.accessToken || response?.data?.createdItem?.accessToken;
   if (!token) {
@@ -202,19 +256,16 @@ async function getAppGalleryAccessToken() {
     return appGalleryAccessTokenObj.token;
   }
 
-  const response = await http.post(
-    `${appGalleryConfig.authBaseUrl}/api/oauth2/v1/token`,
-    {
+  const response = await request({
+    method: 'POST',
+    url: `${appGalleryConfig.authBaseUrl}/api/oauth2/v1/token`,
+    data: {
       grant_type: 'client_credentials',
       client_id: appGalleryConfig.clientId,
       client_secret: appGalleryConfig.clientSecret
     },
-    {
-      headers: {
-        'Content-Type': 'application/json'
-      }
-    }
-  );
+    headers: { 'Content-Type': 'application/json' }
+  });
 
   const token = response?.data?.access_token;
   const expiresIn = Number(response?.data?.expires_in || 3600);
@@ -248,14 +299,15 @@ async function getHuaweiServiceAccountToken() {
     keyid: key.key_id
   });
 
-  const response = await http.post(
-    key.token_uri,
-    new URLSearchParams({
+  const response = await request({
+    method: 'POST',
+    url: key.token_uri,
+    data: new URLSearchParams({
       grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
       assertion
     }).toString(),
-    { headers: { 'Content-Type': 'application/x-www-form-urlencoded' } }
-  );
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' }
+  });
 
   const token = response?.data?.access_token;
   const expiresIn = Number(response?.data?.expires_in || 3600);
@@ -309,7 +361,8 @@ server.registerTool(
   async ({ contentId }) => {
     try {
       const token = await getSamsungAccessToken();
-      const response = await http.get('https://devapi.samsungapps.com/seller/contentInfo', {
+      const response = await request({
+        url: 'https://devapi.samsungapps.com/seller/contentInfo',
         params: { contentId },
         headers: {
           Authorization: `Bearer ${token}`,
@@ -339,7 +392,7 @@ server.registerTool(
   async ({ method, endpoint, params, data }) => {
     try {
       const token = await getSamsungAccessToken();
-      const response = await http({
+      const response = await request({
         method,
         url: `https://devapi.samsungapps.com${endpoint}`,
         params,
@@ -410,7 +463,7 @@ const appGalleryRequestSchema = {
 const appGalleryRequestHandler = async ({ method, endpoint, params, data }) => {
   try {
     const token = await getAppGalleryAccessToken();
-    const response = await http({
+    const response = await request({
       method,
       url: `${appGalleryConfig.apiBaseUrl}${endpoint}`,
       params,
@@ -516,10 +569,10 @@ server.registerTool(
     try {
       assertHuaweiUrl(url);
       const token = await getHuaweiServiceAccountToken();
-      const response = await http({
+      const response = await request({
         method,
         url,
-        beforeRedirect: (options) => assertHuaweiUrl(options.href),
+        checkUrl: assertHuaweiUrl,
         params,
         data,
         headers: {
@@ -551,10 +604,10 @@ server.registerTool(
     try {
       if (!huaweiApiKey) throw new Error('HUAWEI_API_KEY is not set in the MCP .env');
       assertHuaweiUrl(url);
-      const response = await http({
+      const response = await request({
         method,
         url,
-        beforeRedirect: (options) => assertHuaweiUrl(options.href),
+        checkUrl: assertHuaweiUrl,
         params: { ...(params || {}), key: huaweiApiKey },
         data,
         headers: { 'Content-Type': 'application/json' }
