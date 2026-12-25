@@ -26,7 +26,7 @@ Reference: https://developer.samsung.com/galaxy-store/galaxy-store-developer-api
 - **Prerequisites:** Seller Portal account with **commercial seller status**; app already registered in Seller Portal (API cannot register new apps).
 - **Auth flow:**
   1. Seller Portal → Assistance → API Service → create a **service account** → download private key, note service-account ID.
-  2. Build a JWT (RS256, signed with the private key; `iss` = service-account ID, scopes `["publishing"]`).
+  2. Build a JWT (RS256, signed with the private key; `iss` = service-account ID, scopes `["publishing"]`, plus `"gss"` for the statistics API; `exp` at most 20 minutes after `iat`).
   3. `POST /auth/accessToken` with `Authorization: Bearer <JWT>` → access token.
   4. Every call needs headers `Authorization: Bearer <access_token>` **and** `service-account-id: <id>`.
 - **Main endpoints:** `GET /seller/contentList` (app list), `GET /seller/contentInfo` (details), `POST /seller/contentUpdate` (metadata), `POST /seller/createUploadSessionId` then `POST /galaxyapi/fileUpload` (binary/asset upload), `POST /seller/v2/content/binary` (attach binary), `POST /seller/contentSubmit` (submit review).
@@ -53,7 +53,7 @@ All four are issued from developer.huawei.com → Console → Credentials (verif
 ### Auth flow — Connect API client (for publishing)
 
 1. AGC → Users and permissions → API key → **Connect API** → Create client. **Set Project = N/A** (team-level) — otherwise every call returns 403.
-2. `POST /oauth2/v1/token` with **JSON body** `{grant_type: "client_credentials", client_id, client_secret}` → access token (~48 h). Form-urlencoded body fails with an empty error — must be JSON.
+2. `POST /api/oauth2/v1/token` with **JSON body** `{grant_type: "client_credentials", client_id, client_secret}` → access token (~48 h). Form-urlencoded body fails with an empty error — must be JSON.
 3. Headers on every call: `Authorization: Bearer <token>` **and** `client_id: <id>`.
 
 ### Auth flow — Service account key (for non-publish Huawei APIs)
@@ -124,7 +124,7 @@ Auth: https://developer.amazon.com/docs/app-submission-api/auth.html
 
 ## 5. vivo — Developers Open API
 
-Docs: PDF only — https://exbps-vivofs-asia.vivoglobal.com/ZDDi1WlyKt3GqD2d/developer/common/2023/3/3/816230920062238720.pdf (local copy: `references/vivo-open-api.pdf`)
+Docs: PDF only — https://exbps-vivofs-asia.vivoglobal.com/ZDDi1WlyKt3GqD2d/developer/common/2023/3/3/816230920062238720.pdf
 
 - **Single endpoint, RPC style:** `POST https://developer-api.vivo.com/router/rest` — the `method` param selects the operation. UTF-8, form-encoded (multipart when uploading files).
 - **Getting keys:** access key + access secret are assigned on the vivo Developers platform (https://developer.vivo.com) — request them via vivo's BD team contact.

@@ -14,3 +14,6 @@ npm-debug.log*
 .DS_Store
 .idea/
 .vscode/
+
+# Packed tarballs
+*.tgz

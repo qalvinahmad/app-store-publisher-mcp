@@ -1,32 +1,40 @@
+<img src="assets/logo.png" alt="App Store Publisher MCP logo" width="96">
+
 # App Store Publisher MCP
 
-**MCP server to publish Android apps to Samsung Galaxy Store and Huawei AppGallery straight from AI agents** — Claude Code, Claude Desktop, Cursor, VS Code, Google Antigravity, and OpenCode.
+**MCP server for managing Android app releases on Samsung Galaxy Store and Huawei AppGallery from an AI agent** such as Claude Code, Claude Desktop, Cursor, VS Code, Google Antigravity or OpenCode.
 
-Wraps the [Samsung Galaxy Store Developer (Seller) API](https://developer.samsung.com/galaxy-store/galaxy-store-developer-api.html) and the [Huawei AppGallery Connect API](https://developer.huawei.com/consumer/en/doc/AppGallery-connect-Guides/agcapi-publish_api_overview-0000001111685332) as [Model Context Protocol](https://modelcontextprotocol.io) tools, so your AI coding agent can check app status, upload binaries, update store listings, submit apps for review, and verify Samsung IAP receipts — without you ever leaving the editor.
+Wraps the [Samsung Galaxy Store Developer (Seller) API](https://developer.samsung.com/galaxy-store/galaxy-store-developer-api.html) and the [Huawei AppGallery Connect API](https://developer.huawei.com/consumer/en/doc/AppGallery-connect-Guides/agcapi-publish_api_overview-0000001111685332) as [Model Context Protocol](https://modelcontextprotocol.io) tools, so your AI coding agent can check app status, update store listings, submit apps for review, and verify Samsung IAP receipts.
 
-Bonus: [`docs/app-store-publish-apis.md`](docs/app-store-publish-apis.md) is a field-tested reference for publishing APIs across **7 stores** — Samsung Galaxy Store, Huawei AppGallery, RuStore, Amazon Appstore, vivo, OPPO, and APKPure — including auth flows, endpoints, signing code, and the undocumented gotchas below.
+It sends JSON requests only. It can create an upload session or upload URL, but the APK or AAB file itself has to be sent with another tool, for example `curl`.
+
+> **These tools act on your live store account.** `samsung_api_request`, `appgallery_api_request`, `huawei_api_request`, `huawei_sa_api_request` and `huawei_public_api_request` can publish, change or delete things when used with any method other than `GET`. Keep your MCP client's approval prompt on for them.
+
+![Tool list with the publishing tools marked, sample output](assets/previews/preview-1.png)
+
+[`docs/app-store-publish-apis.md`](docs/app-store-publish-apis.md) is a field-tested reference for publishing APIs across **7 stores** — Samsung Galaxy Store, Huawei AppGallery, RuStore, Amazon Appstore, vivo, OPPO, and APKPure — including auth flows, endpoints, signing code, and the gotchas below.
 
 ## Features
 
-- 🏪 **Samsung Galaxy Store Seller API** — app list & details, arbitrary Content Publish API calls (binaries, metadata, submission, staged rollout), JWT service-account auth handled for you
-- 📱 **Huawei AppGallery Connect Publishing API** — appid lookup, app info, file upload URLs, submission; supports all three Huawei credential types (Connect API client, service-account key JSON, public API key)
-- 🧾 **Samsung IAP receipt verification** — validate purchase receipt JWTs against your IAP public key
-- 🔐 Tokens cached and auto-refreshed; credentials stay in a local `.env`, never in code
-- 🤖 Works with any MCP client: Claude Code, Claude Desktop, Cursor, VS Code, Antigravity, OpenCode
+- **Samsung Galaxy Store Seller API**: app list and details, listing updates, submission and staged rollout. Signs the service-account JWT for you.
+- **Huawei AppGallery Connect Publishing API**: app ID lookup, app info, upload URLs and submission. Supports the Connect API client, service-account key and public API key.
+- **Samsung IAP receipts**: checks purchase receipt JWTs offline against your IAP public key.
+- **Credentials stay on your machine**: tokens are cached in memory, never returned by a tool, and masked in error messages. Huawei credentials are sent only to Huawei domains.
+- **Risk labels**: every tool that can change a store carries a warning and the MCP `destructiveHint` annotation.
 
 ## Tools
 
 | Tool | What it does |
 |---|---|
-| `samsung_get_access_token` | Create/refresh a Seller API access token (JWT RS256 service account) |
+| `samsung_get_access_token` | Check that the Samsung service-account sign-in works |
 | `samsung_get_app_details` | `GET /seller/contentInfo` for a contentId |
-| `samsung_api_request` | Any Galaxy Store Developer API request (list apps, add binary, submit, …) |
+| `samsung_api_request` | **Can publish.** Any Galaxy Store Developer API request (list apps, update, submit, …) |
 | `samsung_iap_verify_receipt` | Verify a Samsung IAP receipt JWT |
-| `appgallery_get_access_token` / `huawei_get_access_token` | Connect API client token (**the only token type the Publish API accepts**) |
-| `appgallery_api_request` / `huawei_api_request` | Any AppGallery Connect API request (`/api/publish/v2/*`) |
-| `huawei_get_service_account_token` | JWT-bearer token from a service-account key JSON |
-| `huawei_sa_api_request` | Call Huawei/AGC service APIs with the service-account token |
-| `huawei_public_api_request` | Call Huawei public APIs with an API key (`key=` param) |
+| `appgallery_get_access_token` / `huawei_get_access_token` | Check that the Connect API client sign-in works (**the only sign-in the Publish API accepts**) |
+| `appgallery_api_request` / `huawei_api_request` | **Can publish.** Any AppGallery Connect API request (`/api/publish/v2/*`) |
+| `huawei_get_service_account_token` | Check that the service-account key sign-in works |
+| `huawei_sa_api_request` | **Can change data.** Call Huawei/AGC service APIs with the service-account token |
+| `huawei_public_api_request` | **Can change data.** Call Huawei public APIs with an API key (`key=` param) |
 
 ## Quick start
 
@@ -35,7 +43,10 @@ git clone https://github.com/qalvinahmad/app-store-publisher-mcp.git
 cd app-store-publisher-mcp
 npm install
 cp .env.example .env   # fill in your credentials
+npm test               # calls all 11 tools against mocked stores; needs no credentials
 ```
+
+Install from this repository; the package is not published on npm. The server reads `MOBILE_STORE_MCP_ENV` if set, then `.env` in this folder, then `~/.mcp/mobile-store-apis/.env`. Fill in only the stores you use.
 
 ### Claude Code
 
@@ -103,7 +114,10 @@ claude mcp add app-store-publisher -- node /path/to/app-store-publisher-mcp/inde
 
 **Huawei AppGallery** — [AppGallery Connect](https://developer.huawei.com/consumer/en/service/josp/agc/index.html) → Users and permissions → API key → **Connect API** → create a client with **Project = N/A** (team-level; anything else returns 403) → `APPGALLERY_CLIENT_ID`, `APPGALLERY_CLIENT_SECRET`. Optionally add a service-account key JSON and/or an API key from Console → Credentials.
 
-## Gotchas we learned the hard way (all verified against the live APIs)
+## Gotchas
+
+Found while using the live APIs in July 2026.
+
 
 1. **Huawei's Publish API only accepts Connect API *client* tokens.** Service-account (JWT-bearer) tokens are rejected with `205524993 "client token auth failed"` — no matter which headers you send.
 2. **Huawei's client token endpoint wants a JSON body.** Sending `application/x-www-form-urlencoded` fails with an *empty* error body.
@@ -121,6 +135,8 @@ claude mcp add app-store-publisher -- node /path/to/app-store-publisher-mcp/inde
 ## Related documentation
 
 Full 7-store publishing API reference (RuStore signature auth, Amazon Appstore edit flow, vivo HMAC signing with working code, OPPO and APKPure manual-only notes): [`docs/app-store-publish-apis.md`](docs/app-store-publish-apis.md)
+
+Samsung, Galaxy Store, Huawei and AppGallery are trademarks of their owners. This is an independent project, not affiliated with or endorsed by them.
 
 ## License
 

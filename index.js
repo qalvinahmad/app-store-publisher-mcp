@@ -1,10 +1,18 @@
+#!/usr/bin/env node
+const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const envPath = process.env.MOBILE_STORE_MCP_ENV || path.join(os.homedir(), '.mcp', 'mobile-store-apis', '.env');
-require('dotenv').config({ path: envPath });
+// First match wins: explicit path, .env next to this file, then the location
+// used by the older mobile-store-apis setup.
+const envPath =
+  process.env.MOBILE_STORE_MCP_ENV ||
+  [path.join(__dirname, '.env'), path.join(os.homedir(), '.mcp', 'mobile-store-apis', '.env')].find((p) =>
+    fs.existsSync(p)
+  );
+// `quiet` matters: dotenv 17+ logs to stdout, which carries the MCP protocol.
+if (envPath) require('dotenv').config({ path: envPath, quiet: true });
 
-const fs = require('fs');
 const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');
 const { StdioServerTransport } = require('@modelcontextprotocol/sdk/server/stdio.js');
 const { z } = require('zod');
@@ -33,8 +41,11 @@ const appGalleryConfig = {
 // Huawei service-account key (JSON from Console > Credentials > Service account keys).
 // Tokens from this flow are for Huawei/AGC service APIs; the Publish API only
 // accepts Connect API client tokens (client_credentials above).
-const huaweiServiceAccountFile =
-  process.env.HUAWEI_SERVICE_ACCOUNT_FILE || path.join(__dirname, 'huawei-service-account.json');
+// A relative path is resolved from the folder of the .env file, not the client's cwd.
+const huaweiServiceAccountFile = path.resolve(
+  envPath ? path.dirname(path.resolve(envPath)) : __dirname,
+  process.env.HUAWEI_SERVICE_ACCOUNT_FILE || 'huawei-service-account.json'
+);
 
 // API key for Huawei public APIs (passed as the `key` query parameter).
 const huaweiApiKey = process.env.HUAWEI_API_KEY || '';
@@ -44,7 +55,9 @@ let huaweiServiceAccountKey = null;
 function getHuaweiServiceAccountKey() {
   if (huaweiServiceAccountKey) return huaweiServiceAccountKey;
   if (!fs.existsSync(huaweiServiceAccountFile)) {
-    throw new Error(`Huawei service account key file not found: ${huaweiServiceAccountFile} (set HUAWEI_SERVICE_ACCOUNT_FILE)`);
+    throw new Error(
+      `Huawei service account key file not found: ${huaweiServiceAccountFile} (set HUAWEI_SERVICE_ACCOUNT_FILE)`
+    );
   }
   huaweiServiceAccountKey = JSON.parse(fs.readFileSync(huaweiServiceAccountFile, 'utf8'));
   return huaweiServiceAccountKey;
@@ -54,6 +67,13 @@ function assertSamsungConfig() {
   const missing = [];
   if (!samsungConfig.serviceAccountId) missing.push('SAMSUNG_SERVICE_ACCOUNT_ID');
   if (!samsungConfig.privateKey) missing.push('SAMSUNG_PRIVATE_KEY');
+  if (missing.length > 0) {
+    throw new Error(`Missing Samsung env vars: ${missing.join(', ')}`);
+  }
+}
+
+function assertSamsungIapConfig() {
+  const missing = [];
   if (!samsungConfig.iapKeyId) missing.push('SAMSUNG_IAP_KEY_ID');
   if (!samsungConfig.iapPublicKey) missing.push('SAMSUNG_IAP_PUBLIC_KEY');
   if (missing.length > 0) {
@@ -69,6 +89,64 @@ function assertAppGalleryConfig() {
     throw new Error(`Missing AppGallery env vars: ${missing.join(', ')}`);
   }
 }
+
+// Hosts that may receive the Huawei service-account token or API key.
+const HUAWEI_DOMAINS = ['huawei.com', 'hicloud.com', 'dbankcloud.com', 'dbankcloud.cn'];
+
+function assertHuaweiUrl(value) {
+  const { protocol, hostname, username, password } = new URL(value);
+  const allowed = HUAWEI_DOMAINS.some((d) => hostname === d || hostname.endsWith(`.${d}`));
+  if (protocol !== 'https:' || !allowed || username || password) {
+    throw new Error(
+      `Refused to send Huawei credentials to ${hostname || value}. Use an https URL on: ${HUAWEI_DOMAINS.join(', ')}.`
+    );
+  }
+}
+
+const http = axios.create({ timeout: 60000 });
+
+// Configured secrets and live tokens must never reach the client or the log.
+function redact(text) {
+  const secrets = [
+    samsungConfig.privateKey,
+    appGalleryConfig.clientSecret,
+    huaweiApiKey,
+    huaweiServiceAccountKey?.private_key,
+    samsungAccessTokenObj?.token,
+    appGalleryAccessTokenObj?.token,
+    huaweiSaTokenObj?.token
+  ];
+  let out = String(text);
+  for (const secret of secrets) {
+    if (!secret) continue;
+    for (const form of [secret, JSON.stringify(secret).slice(1, -1), encodeURIComponent(secret)]) {
+      out = out.split(form).join('[redacted]');
+    }
+  }
+  return out
+    .replace(/("(?:access_?token|refresh_token|client_secret|assertion)"\s*:\s*")[^"]+/gi, '$1[redacted]')
+    .replace(/(Bearer\s+)[\w.~+/=-]+/g, '$1[redacted]');
+}
+
+function textResult(value) {
+  return { content: [{ type: 'text', text: redact(JSON.stringify(value, null, 2) ?? 'Empty response') }] };
+}
+
+function errorResult(error, prefix = 'Error') {
+  const detail = error.response
+    ? `HTTP ${error.response.status} ${JSON.stringify(error.response.data)}`
+    : error.message;
+  return { content: [{ type: 'text', text: redact(`${prefix}: ${detail}`) }], isError: true };
+}
+
+const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true };
+const LOCAL_READ_ONLY = { ...READ_ONLY, openWorldHint: false };
+const CAN_CHANGE_STORE = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
+
+const WRITE_WARNING =
+  'WARNING: POST, PUT, PATCH and DELETE act on the live store account at once. They can change a public listing, ' +
+  'submit an app for review, start a rollout or delete data, and there is no undo here. ' +
+  'Before any method other than GET, show the user the exact request and get their approval.';
 
 const server = new McpServer({
   name: 'mobile-store-apis',
@@ -93,7 +171,7 @@ async function getSamsungAccessToken() {
     { algorithm: 'RS256' }
   );
 
-  const response = await axios.post(
+  const response = await http.post(
     'https://devapi.samsungapps.com/auth/accessToken',
     {},
     {
@@ -124,7 +202,7 @@ async function getAppGalleryAccessToken() {
     return appGalleryAccessTokenObj.token;
   }
 
-  const response = await axios.post(
+  const response = await http.post(
     `${appGalleryConfig.authBaseUrl}/api/oauth2/v1/token`,
     {
       grant_type: 'client_credentials',
@@ -142,7 +220,9 @@ async function getAppGalleryAccessToken() {
   const expiresIn = Number(response?.data?.expires_in || 3600);
 
   if (!token) {
-    throw new Error(`AppGallery auth succeeded but no access_token field was found: ${JSON.stringify(response.data)}`);
+    throw new Error(
+      `AppGallery auth succeeded but no access_token field was found (fields: ${Object.keys(response.data || {}).join(', ') || 'none'})`
+    );
   }
 
   appGalleryAccessTokenObj = {
@@ -163,13 +243,12 @@ async function getHuaweiServiceAccountToken() {
 
   const key = getHuaweiServiceAccountKey();
   const now = Math.floor(Date.now() / 1000);
-  const assertion = jwt.sign(
-    { iss: key.sub_account, aud: key.token_uri, iat: now, exp: now + 3600 },
-    key.private_key,
-    { algorithm: 'RS256', keyid: key.key_id }
-  );
+  const assertion = jwt.sign({ iss: key.sub_account, aud: key.token_uri, iat: now, exp: now + 3600 }, key.private_key, {
+    algorithm: 'RS256',
+    keyid: key.key_id
+  });
 
-  const response = await axios.post(
+  const response = await http.post(
     key.token_uri,
     new URLSearchParams({
       grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
@@ -181,7 +260,9 @@ async function getHuaweiServiceAccountToken() {
   const token = response?.data?.access_token;
   const expiresIn = Number(response?.data?.expires_in || 3600);
   if (!token) {
-    throw new Error(`Huawei service-account auth succeeded but no access_token field was found: ${JSON.stringify(response.data)}`);
+    throw new Error(
+      `Huawei service-account auth succeeded but no access_token field was found (fields: ${Object.keys(response.data || {}).join(', ') || 'none'})`
+    );
   }
 
   huaweiSaTokenObj = {
@@ -192,75 +273,73 @@ async function getHuaweiServiceAccountToken() {
   return huaweiSaTokenObj.token;
 }
 
-server.tool(
+server.registerTool(
   'samsung_get_access_token',
-  'Generate/refresh Samsung Seller API access token',
-  {},
+  {
+    title: 'Check Samsung sign-in',
+    description:
+      'Sign in to the Samsung Seller API and report whether it worked. The token itself is kept inside the server and never returned.',
+    inputSchema: {},
+    annotations: READ_ONLY
+  },
   async () => {
     try {
       const token = await getSamsungAccessToken();
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(
-              {
-                ok: true,
-                serviceAccountId: samsungConfig.serviceAccountId,
-                tokenPreview: `${token.slice(0, 14)}...${token.slice(-10)}`,
-                cachedUntil: new Date(samsungAccessTokenObj.expiresAt).toISOString()
-              },
-              null,
-              2
-            )
-          }
-        ]
-      };
+      return textResult({
+        ok: true,
+        serviceAccountId: samsungConfig.serviceAccountId,
+        cachedUntil: new Date(samsungAccessTokenObj.expiresAt).toISOString()
+      });
     } catch (error) {
-      return { content: [{ type: 'text', text: `Error: ${error.message}` }], isError: true };
+      return errorResult(error);
     }
   }
 );
 
-server.tool(
+server.registerTool(
   'samsung_get_app_details',
-  "View Seller's App Details (GET /seller/contentInfo)",
   {
-    contentId: z.string().regex(/^\d{12}$/, 'contentId must be exactly 12 digits')
+    title: 'Samsung app details',
+    description: "Read one app's details (GET /seller/contentInfo). Changes nothing.",
+    inputSchema: {
+      contentId: z.string().regex(/^\d{12}$/, 'contentId must be exactly 12 digits')
+    },
+    annotations: READ_ONLY
   },
   async ({ contentId }) => {
     try {
       const token = await getSamsungAccessToken();
-      const response = await axios.get('https://devapi.samsungapps.com/seller/contentInfo', {
+      const response = await http.get('https://devapi.samsungapps.com/seller/contentInfo', {
         params: { contentId },
         headers: {
           Authorization: `Bearer ${token}`,
           'service-account-id': samsungConfig.serviceAccountId
         }
       });
-      return { content: [{ type: 'text', text: JSON.stringify(response.data, null, 2) }] };
+      return textResult(response.data);
     } catch (error) {
-      return {
-        content: [{ type: 'text', text: `Error: ${error.response ? JSON.stringify(error.response.data) : error.message}` }],
-        isError: true
-      };
+      return errorResult(error);
     }
   }
 );
 
-server.tool(
+server.registerTool(
   'samsung_api_request',
-  'Make a request to the Samsung Galaxy Store Developer API',
   {
-    method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
-    endpoint: z.string().startsWith('/'),
-    params: z.record(z.string(), z.any()).optional(),
-    data: z.record(z.string(), z.any()).optional()
+    title: 'Samsung store request (can publish)',
+    description: `Send a request to the Samsung Galaxy Store Developer API, such as GET /seller/contentList or POST /seller/contentSubmit. JSON bodies only; it cannot upload files. ${WRITE_WARNING}`,
+    inputSchema: {
+      method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
+      endpoint: z.string().startsWith('/'),
+      params: z.record(z.string(), z.any()).optional(),
+      data: z.record(z.string(), z.any()).optional()
+    },
+    annotations: CAN_CHANGE_STORE
   },
   async ({ method, endpoint, params, data }) => {
     try {
       const token = await getSamsungAccessToken();
-      const response = await axios({
+      const response = await http({
         method,
         url: `https://devapi.samsungapps.com${endpoint}`,
         params,
@@ -271,76 +350,54 @@ server.tool(
           'Content-Type': 'application/json'
         }
       });
-      return { content: [{ type: 'text', text: JSON.stringify(response.data, null, 2) }] };
+      return textResult(response.data);
     } catch (error) {
-      return {
-        content: [{ type: 'text', text: `Error: ${error.response ? JSON.stringify(error.response.data) : error.message}` }],
-        isError: true
-      };
+      return errorResult(error);
     }
   }
 );
 
-server.tool(
+server.registerTool(
   'samsung_iap_verify_receipt',
-  'Verify Samsung IAP receipt JWT using configured public key',
   {
-    receiptJwt: z.string()
+    title: 'Verify Samsung IAP receipt',
+    description: 'Verify a Samsung IAP receipt JWT offline with the configured public key.',
+    inputSchema: {
+      receiptJwt: z.string()
+    },
+    annotations: LOCAL_READ_ONLY
   },
   async ({ receiptJwt }) => {
     try {
-      assertSamsungConfig();
+      assertSamsungIapConfig();
       const decoded = jwt.verify(receiptJwt, samsungConfig.iapPublicKey, { algorithms: ['RS256'] });
       const header = jwt.decode(receiptJwt, { complete: true })?.header || {};
       const keyIdMatches = !header.kid || header.kid === samsungConfig.iapKeyId;
 
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(
-              {
-                verified: true,
-                keyIdConfigured: samsungConfig.iapKeyId,
-                receiptHeaderKid: header.kid || null,
-                keyIdMatches,
-                payload: decoded
-              },
-              null,
-              2
-            )
-          }
-        ]
-      };
+      return textResult({
+        verified: true,
+        keyIdConfigured: samsungConfig.iapKeyId,
+        receiptHeaderKid: header.kid || null,
+        keyIdMatches,
+        payload: decoded
+      });
     } catch (error) {
-      return { content: [{ type: 'text', text: `Invalid IAP Receipt: ${error.message}` }], isError: true };
+      return errorResult(error, 'Invalid IAP receipt');
     }
   }
 );
 
 const appGalleryTokenHandler = async () => {
-    try {
-      const token = await getAppGalleryAccessToken();
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(
-              {
-                ok: true,
-                clientId: appGalleryConfig.clientId,
-                tokenPreview: `${token.slice(0, 14)}...${token.slice(-10)}`,
-                cachedUntil: new Date(appGalleryAccessTokenObj.expiresAt).toISOString()
-              },
-              null,
-              2
-            )
-          }
-        ]
-      };
-    } catch (error) {
-      return { content: [{ type: 'text', text: `Error: ${error.message}` }], isError: true };
-    }
+  try {
+    const token = await getAppGalleryAccessToken();
+    return textResult({
+      ok: true,
+      clientId: appGalleryConfig.clientId,
+      cachedUntil: new Date(appGalleryAccessTokenObj.expiresAt).toISOString()
+    });
+  } catch (error) {
+    return errorResult(error);
+  }
 };
 
 const appGalleryRequestSchema = {
@@ -353,7 +410,7 @@ const appGalleryRequestSchema = {
 const appGalleryRequestHandler = async ({ method, endpoint, params, data }) => {
   try {
     const token = await getAppGalleryAccessToken();
-    const response = await axios({
+    const response = await http({
       method,
       url: `${appGalleryConfig.apiBaseUrl}${endpoint}`,
       params,
@@ -364,92 +421,105 @@ const appGalleryRequestHandler = async ({ method, endpoint, params, data }) => {
         'Content-Type': 'application/json'
       }
     });
-    return { content: [{ type: 'text', text: JSON.stringify(response.data, null, 2) }] };
+    return textResult(response.data);
   } catch (error) {
-    return {
-      content: [{ type: 'text', text: `Error: ${error.response ? JSON.stringify(error.response.data) : error.message}` }],
-      isError: true
-    };
+    return errorResult(error);
   }
 };
 
-server.tool(
+server.registerTool(
   'appgallery_get_access_token',
-  'Generate/refresh AppGallery Connect API access token (client_credentials — required for the Publish API)',
-  {},
+  {
+    title: 'Check AppGallery sign-in',
+    description:
+      'Sign in to AppGallery Connect with the API client (required for the Publish API) and report whether it worked. The token itself is never returned.',
+    inputSchema: {},
+    annotations: READ_ONLY
+  },
   appGalleryTokenHandler
 );
 
 // Alias kept from the old standalone huawei-appgallery-connect MCP so existing workflows keep working.
-server.tool(
+server.registerTool(
   'huawei_get_access_token',
-  'Alias of appgallery_get_access_token (kept from the old huawei-appgallery-connect MCP)',
-  {},
+  {
+    title: 'Check AppGallery sign-in (alias)',
+    description: 'Alias of appgallery_get_access_token, kept for older setups.',
+    inputSchema: {},
+    annotations: READ_ONLY
+  },
   appGalleryTokenHandler
 );
 
-server.tool(
+server.registerTool(
   'appgallery_api_request',
-  'Make a request to AppGallery Connect API using the client OAuth token (use this for /api/publish/v2/* endpoints)',
-  appGalleryRequestSchema,
+  {
+    title: 'AppGallery request (can publish)',
+    description: `Send a request to the AppGallery Connect API, such as GET /api/publish/v2/app-info or POST /api/publish/v2/app-submit. JSON bodies only; it cannot upload files. ${WRITE_WARNING}`,
+    inputSchema: appGalleryRequestSchema,
+    annotations: CAN_CHANGE_STORE
+  },
   appGalleryRequestHandler
 );
 
 // Alias kept from the old standalone huawei-appgallery-connect MCP so existing workflows keep working.
-server.tool(
+server.registerTool(
   'huawei_api_request',
-  'Alias of appgallery_api_request (kept from the old huawei-appgallery-connect MCP)',
-  appGalleryRequestSchema,
+  {
+    title: 'AppGallery request (alias, can publish)',
+    description: `Alias of appgallery_api_request, kept for older setups. ${WRITE_WARNING}`,
+    inputSchema: appGalleryRequestSchema,
+    annotations: CAN_CHANGE_STORE
+  },
   appGalleryRequestHandler
 );
 
-server.tool(
+server.registerTool(
   'huawei_get_service_account_token',
-  'Generate/refresh a Huawei service-account token (JWT RS256 jwt-bearer, key file from Console > Credentials > Service account keys). NOT accepted by the Publish API — use appgallery_api_request for publishing.',
-  {},
+  {
+    title: 'Check Huawei service-account sign-in',
+    description:
+      'Sign in with the Huawei service-account key and report whether it worked. The token itself is never returned. The Publish API does not accept this sign-in; use appgallery_api_request for publishing.',
+    inputSchema: {},
+    annotations: READ_ONLY
+  },
   async () => {
     try {
       const token = await getHuaweiServiceAccountToken();
       const key = getHuaweiServiceAccountKey();
-      return {
-        content: [
-          {
-            type: 'text',
-            text: JSON.stringify(
-              {
-                ok: true,
-                keyId: key.key_id,
-                subAccount: key.sub_account,
-                tokenPreview: `${token.slice(0, 14)}...${token.slice(-10)}`,
-                cachedUntil: new Date(huaweiSaTokenObj.expiresAt).toISOString()
-              },
-              null,
-              2
-            )
-          }
-        ]
-      };
+      return textResult({
+        ok: true,
+        keyId: key.key_id,
+        subAccount: key.sub_account,
+        cachedUntil: new Date(huaweiSaTokenObj.expiresAt).toISOString()
+      });
     } catch (error) {
-      return { content: [{ type: 'text', text: `Error: ${error.message}` }], isError: true };
+      return errorResult(error);
     }
   }
 );
 
-server.tool(
+server.registerTool(
   'huawei_sa_api_request',
-  'Make a request to a Huawei/AGC service API using the service-account Bearer token (for APIs that accept service-account auth; the Publish API does not)',
   {
-    method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
-    url: z.string().url().describe('Full URL of the Huawei API endpoint'),
-    params: z.record(z.string(), z.any()).optional(),
-    data: z.record(z.string(), z.any()).optional()
+    title: 'Huawei service API request (can change data)',
+    description: `Send a request to a Huawei service API with the service-account token. Only https URLs on Huawei domains are accepted. Not for the Publish API. ${WRITE_WARNING}`,
+    inputSchema: {
+      method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
+      url: z.string().url().describe('Full URL of the Huawei API endpoint'),
+      params: z.record(z.string(), z.any()).optional(),
+      data: z.record(z.string(), z.any()).optional()
+    },
+    annotations: CAN_CHANGE_STORE
   },
   async ({ method, url, params, data }) => {
     try {
+      assertHuaweiUrl(url);
       const token = await getHuaweiServiceAccountToken();
-      const response = await axios({
+      const response = await http({
         method,
         url,
+        beforeRedirect: (options) => assertHuaweiUrl(options.href),
         params,
         data,
         headers: {
@@ -457,41 +527,41 @@ server.tool(
           'Content-Type': 'application/json'
         }
       });
-      return { content: [{ type: 'text', text: JSON.stringify(response.data, null, 2) }] };
+      return textResult(response.data);
     } catch (error) {
-      return {
-        content: [{ type: 'text', text: `Error: ${error.response ? JSON.stringify(error.response.data) : error.message}` }],
-        isError: true
-      };
+      return errorResult(error);
     }
   }
 );
 
-server.tool(
+server.registerTool(
   'huawei_public_api_request',
-  'Make a request to a Huawei public API using the configured API key (sent as the `key` query parameter)',
   {
-    method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
-    url: z.string().url().describe('Full URL of the Huawei public API endpoint'),
-    params: z.record(z.string(), z.any()).optional(),
-    data: z.record(z.string(), z.any()).optional()
+    title: 'Huawei public API request (can change data)',
+    description: `Send a request to a Huawei public API with the configured API key. Only https URLs on Huawei domains are accepted. ${WRITE_WARNING}`,
+    inputSchema: {
+      method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']),
+      url: z.string().url().describe('Full URL of the Huawei public API endpoint'),
+      params: z.record(z.string(), z.any()).optional(),
+      data: z.record(z.string(), z.any()).optional()
+    },
+    annotations: CAN_CHANGE_STORE
   },
   async ({ method, url, params, data }) => {
     try {
       if (!huaweiApiKey) throw new Error('HUAWEI_API_KEY is not set in the MCP .env');
-      const response = await axios({
+      assertHuaweiUrl(url);
+      const response = await http({
         method,
         url,
+        beforeRedirect: (options) => assertHuaweiUrl(options.href),
         params: { ...(params || {}), key: huaweiApiKey },
         data,
         headers: { 'Content-Type': 'application/json' }
       });
-      return { content: [{ type: 'text', text: JSON.stringify(response.data, null, 2) }] };
+      return textResult(response.data);
     } catch (error) {
-      return {
-        content: [{ type: 'text', text: `Error: ${error.response ? JSON.stringify(error.response.data) : error.message}` }],
-        isError: true
-      };
+      return errorResult(error);
     }
   }
 );
@@ -503,6 +573,6 @@ async function main() {
 }
 
 main().catch((error) => {
-  console.error(error);
+  console.error(redact(error.stack || error.message));
   process.exit(1);
 });

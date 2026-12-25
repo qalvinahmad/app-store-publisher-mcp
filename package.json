@@ -1,11 +1,12 @@
 {
   "name": "app-store-publisher-mcp",
   "version": "1.0.0",
-  "description": "MCP server to publish Android apps to Samsung Galaxy Store & Huawei AppGallery from AI agents (Claude Code, Cursor, VS Code, Antigravity, OpenCode) — Seller API, AppGallery Connect Publishing API, APK/AAB submission, IAP receipt verification.",
+  "description": "MCP server for publishing Android apps to Samsung Galaxy Store & Huawei AppGallery from AI agents (Claude Code, Cursor, VS Code, Antigravity, OpenCode) — Seller API, AppGallery Connect Publishing API, app submission, IAP receipt verification.",
   "main": "index.js",
   "type": "commonjs",
   "scripts": {
-    "start": "node index.js"
+    "start": "node index.js",
+    "test": "node --test test/*.test.js"
   },
   "keywords": [
     "mcp",
@@ -42,5 +43,13 @@
     "dotenv": "^17.3.1",
     "jsonwebtoken": "^9.0.3",
     "zod": "^4.1.11"
-  }
+  },
+  "bin": {
+    "app-store-publisher-mcp": "index.js"
+  },
+  "files": [
+    "index.js",
+    "docs",
+    ".env.example"
+  ]
 }
